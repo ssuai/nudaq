@@ -75,7 +75,18 @@ forwarding to nudaq. `nudaq.alias_path()` returns the same directory from Python
   `probability`, `count` and `get_total_shots`.
 - `get_state(...)` returns a state usable as `np.array(state)`, with `amplitude`, `amplitudes` and
   `overlap`.
-- `observe(kernel, H, *args)` with `H` built from `cudaq.spin.x/y/z/i`.
+- `observe(kernel, H, *args)`, also with a list of operators. The result has `expectation()`,
+  `expectation(term)` for one term of `H` (without its coefficient), and `get_spin()`.
+- Spin operators (`cudaq.spin`):
+  - `x y z i plus minus empty identity from_word`, with `+ - *`, scalar coefficients and `/`.
+  - `term_count`, `qubit_count`, `degrees`, `min_degree`, `max_degree`, iteration over terms,
+    `==`, `copy`, `canonicalize`, `trim`, `distribute_terms`, `dump`.
+  - On a single term: `evaluate_coefficient`, `get_pauli_word(pad_identities)`, `ops_count`,
+    `term_id`, `is_identity`.
+  - `to_matrix(invert_order=False)` and `to_sparse_matrix()`, in CUDA-Q's order: the first of
+    `degrees` is the least significant bit of the index, as in `get_state`.
+  - A product is a one-term `SpinOperator`; CUDA-Q has a separate `SpinOperatorTerm` class with the
+    same methods. Coefficients are numbers (no parameterised coefficients).
 - Also `draw` (plain text list of gates), `set_random_seed`, `get_target`, and `set_target` (accepted,
   ignored).
 
@@ -106,7 +117,7 @@ Allowed argument types: `int float bool complex list[int] list[float] list[bool]
 cudaq.qview cudaq.qvector cudaq.qubit`.
 
 **Not supported:** `get_unitary`, `exp_pauli`, `reset`, mid-circuit measurement with classical
-feed-forward, noise models, `cudaq.run`, `cudaq.vqe`/optimizers, the builder API (`make_kernel`), GPU
+feed-forward, `ObserveResult.counts`, noise models, `cudaq.run`, `cudaq.vqe`/optimizers, the builder API (`make_kernel`), GPU
 targets, multi-QPU execution. `cudaq.draw` prints a gate list, not CUDA-Q's ASCII circuit.
 
 ## Development

@@ -39,7 +39,7 @@ from ._core import (  # noqa: F401
     spin,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 #: The CUDA-Q release whose Python API nudaq follows.
 CUDAQ_API_VERSION = "0.17"

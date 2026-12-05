@@ -593,33 +593,54 @@ def sample(kernel_, *args, shots_count=1000):
 
 
 # spin operators -------------------------------------------------------------
+# A SpinOperator is a sum of Pauli products: {term key: coefficient}, where a term key is a sorted
+# tuple of (qubit, "I"|"X"|"Y"|"Z"). Identities that were written explicitly (spin.i(q), or X*X)
+# stay in the key, as in CUDA-Q; canonicalize() removes them. A single product is a SpinOperator
+# with one term (CUDA-Q has a separate SpinOperatorTerm class with the same methods).
 _P = {"I": _I2, "X": _FIXED["x"], "Y": _FIXED["y"], "Z": _FIXED["z"]}
+_PAULI_PRODUCT = {  # (a, b) -> (phase, a*b)
+    (a, b): next((ph, n) for n, M in _P.items() for ph in (1, -1, 1j, -1j) if np.allclose(_P[a] @ _P[b], ph * M))
+    for a in _P for b in _P
+}
 
 
 class SpinOperator:
     def __init__(self, terms=None):
-        self.terms = dict(terms or {})  # key: tuple(sorted((q,P))) -> coeff
+        self.terms = dict(terms or {})  # key: tuple(sorted((q, P))) -> coeff
 
+    # -- construction ---------------------------------------------------------
+    @staticmethod
+    def empty():
+        """The operator 0 (no terms)."""
+        return SpinOperator()
+
+    @staticmethod
+    def identity(*targets):
+        """The identity: on no qubit (scalar 1), or on the given qubit(s)."""
+        if len(targets) == 1 and not isinstance(targets[0], int):
+            targets = tuple(targets[0])
+        return SpinOperator({tuple(sorted((int(q), "I") for q in set(targets))): 1.0})
+
+    @staticmethod
+    def from_word(word):
+        """Pauli product from a word such as "XZIY"; letter k acts on qubit k."""
+        word = str(word).upper()
+        if not word or set(word) - set("IXYZ"):
+            raise ValueError(f"nudaq: invalid Pauli word {word!r}")
+        return SpinOperator({tuple((q, p) for q, p in enumerate(word)): 1.0})
+
+    # -- algebra --------------------------------------------------------------
     @staticmethod
     def _mul_term(a, b):
         d = dict(a)
         ph = 1
         for q, p in b:
-            if q not in d:
+            if q in d:
+                f, d[q] = _PAULI_PRODUCT[d[q], p]
+                ph *= f
+            else:
                 d[q] = p
-                continue
-            m = _P[d[q]] @ _P[p]
-            for name, M in _P.items():
-                for c in (1, -1, 1j, -1j):
-                    if np.allclose(m, c * M):
-                        ph *= c
-                        d[q] = name
-                        break
-                else:
-                    continue
-                break
-        key = tuple(sorted((q, p) for q, p in d.items() if p != "I"))
-        return key, ph
+        return tuple(sorted(d.items())), ph
 
     def __add__(self, o):
         o = _as_op(o)
@@ -654,8 +675,119 @@ class SpinOperator:
     def __truediv__(self, c):
         return self * (1 / c)
 
+    def __eq__(self, o):
+        if not isinstance(o, SpinOperator):
+            return NotImplemented
+        a, b = self.canonicalize().trim(), o.canonicalize().trim()
+        return a.terms.keys() == b.terms.keys() and all(np.isclose(a.terms[k], b.terms[k]) for k in a.terms)
+
+    __hash__ = None
+
+    def __iter__(self):
+        """The terms (Pauli products with their coefficients), each as a one-term operator."""
+        return iter([SpinOperator({k: v}) for k, v in self.terms.items()])
+
+    def __len__(self):
+        return len(self.terms)
+
+    def copy(self):
+        return SpinOperator(self.terms)
+
+    def canonicalize(self, degrees=None):
+        """Drop identity factors (no argument), or pad every term with identities to `degrees`."""
+        if degrees is None:
+            t = {}
+            for k, v in self.terms.items():
+                k2 = tuple((q, p) for q, p in k if p != "I")
+                t[k2] = t.get(k2, 0) + v
+            return SpinOperator(t)
+        degrees = set(degrees) or set(self.degrees)
+        t = {}
+        for k, v in self.terms.items():
+            d = dict(k)
+            if set(d) - degrees:
+                raise RuntimeError("nudaq: canonicalize: a term acts on a qubit outside the given degrees")
+            k2 = tuple(sorted({**{q: "I" for q in degrees}, **d}.items()))
+            t[k2] = t.get(k2, 0) + v
+        return SpinOperator(t)
+
+    def trim(self, tol=0.0):
+        """Remove terms whose |coefficient| is not above `tol` (exact zeros with the default)."""
+        return SpinOperator({k: v for k, v in self.terms.items() if abs(v) > tol})
+
+    def distribute_terms(self, chunks):
+        """Split the terms into `chunks` sums (as evenly as possible)."""
+        items = list(self.terms.items())
+        n = max(1, int(chunks))
+        size = -(-len(items) // n) if items else 0
+        return [SpinOperator(dict(items[i * size:(i + 1) * size])) for i in range(n)]
+
+    # -- properties -----------------------------------------------------------
+    @property
+    def degrees(self):
+        """Sorted qubit indices the operator acts on."""
+        return sorted({q for k in self.terms for q, _ in k})
+
+    @property
+    def min_degree(self):
+        d = self.degrees
+        if not d:
+            raise RuntimeError("nudaq: operator acts on no qubit")
+        return d[0]
+
+    @property
+    def max_degree(self):
+        d = self.degrees
+        if not d:
+            raise RuntimeError("nudaq: operator acts on no qubit")
+        return d[-1]
+
+    @property
+    def qubit_count(self):
+        return len(self.degrees)
+
+    @property
+    def term_count(self):
+        return len(self.terms)
+
+    @property
+    def parameters(self):
+        return {}
+
+    # -- single-term accessors (CUDA-Q: SpinOperatorTerm) ----------------------
+    def _single(self, what):
+        if len(self.terms) != 1:
+            raise ValueError(f"nudaq: {what} needs a single Pauli product, this operator has {len(self.terms)} terms")
+        return next(iter(self.terms.items()))
+
+    @property
+    def coefficient(self):
+        return self._single("coefficient")[1]
+
+    def evaluate_coefficient(self, parameters=None):
+        return complex(self._single("evaluate_coefficient")[1])
+
+    @property
+    def ops_count(self):
+        return len(self._single("ops_count")[0])
+
+    @property
+    def term_id(self):
+        return "".join(f"{p}{q}" for q, p in self._single("term_id")[0])
+
+    def is_identity(self):
+        return all(p == "I" for q, p in self._single("is_identity")[0])
+
+    def get_pauli_word(self, pad_identities=0):
+        """Pauli letters for qubits 0, 1, ..., max degree (I where nothing acts), padded with I to
+        `pad_identities` letters. Qubit 0 is the left-most letter."""
+        d = dict(self._single("get_pauli_word")[0])
+        n = max([q + 1 for q in d] + [int(pad_identities)])
+        return "".join(d.get(q, "I") for q in range(n))
+
+    # -- matrices -------------------------------------------------------------
     def _matrix(self, n):
-        """MSB-first matrix (qubit 0 most significant), matching the tensor layout."""
+        """MSB-first matrix on qubits 0..n-1 (qubit 0 most significant), matching the tensor layout."""
         M = np.zeros((2 ** n, 2 ** n), dtype=complex)
         for key, c in self.terms.items():
             d = dict(key)
@@ -665,8 +797,45 @@ class SpinOperator:
             M += c * m
         return M
 
+    def to_matrix(self, dimensions=None, parameters=None, invert_order=False, **kwargs):
+        """Dense matrix over `degrees`, in CUDA-Q's order: the first degree is the least significant
+        bit of the row/column index (as in get_state). invert_order=True makes it the most significant."""
+        if dimensions and any(v != 2 for v in dict(dimensions).values()):
+            raise ValueError("nudaq: spin operators have dimension 2")
+        degs = self.degrees
+        M = np.zeros((2 ** len(degs), 2 ** len(degs)), dtype=complex)
+        for key, c in self.terms.items():
+            d = dict(key)
+            m = np.array([[1]], dtype=complex)
+            for q in (degs if invert_order else degs[::-1]):
+                m = np.kron(m, _P[d.get(q, "I")])
+            M += c * m
+        return M
+
+    def to_sparse_matrix(self, dimensions=None, parameters=None, invert_order=False, **kwargs):
+        """(values, rows, columns) of the nonzero entries of to_matrix(), e.g. for scipy.sparse.csr_array."""
+        M = self.to_matrix(dimensions, parameters, invert_order)
+        r, c = np.nonzero(M)
+        return [complex(v) for v in M[r, c]], [int(x) for x in r], [int(x) for x in c]
+
+    # -- text -----------------------------------------------------------------
     def __str__(self):
-        return " + ".join(f"{v}*" + ("".join(f"{p}{q}" for q, p in k) or "I") for k, v in self.terms.items())
+        if not self.terms:
+            return "0"
+        parts = []
+        for k, v in self.terms.items():
+            v = complex(v)
+            coef = f"({v.real:g}{v.imag:+g}i)"
+            parts.append(coef + ("".join(f" {p}{q}" for q, p in k) or ""))
+        return " + ".join(parts)
+
+    __repr__ = __str__
+
+    def to_string(self):
+        return str(self)
+
+    def dump(self):
+        print(self)
 
 
 def _as_op(o):
@@ -676,50 +845,90 @@ def _as_op(o):
 
 
 class _SpinNS:
-    @staticmethod
-    def x(q):
-        return SpinOperator({((q, "X"),): 1.0})
+    """Mirror of the `cudaq.spin` module."""
+    SpinOperator = SpinOperator
 
     @staticmethod
-    def y(q):
-        return SpinOperator({((q, "Y"),): 1.0})
+    def x(target):
+        return SpinOperator({((int(target), "X"),): 1.0})
 
     @staticmethod
-    def z(q):
-        return SpinOperator({((q, "Z"),): 1.0})
+    def y(target):
+        return SpinOperator({((int(target), "Y"),): 1.0})
 
     @staticmethod
-    def i(q):
-        return SpinOperator({(): 1.0})
+    def z(target):
+        return SpinOperator({((int(target), "Z"),): 1.0})
+
+    @staticmethod
+    def i(target=None):
+        """Identity on `target` (it counts as a degree), or the scalar identity without a target."""
+        return SpinOperator.identity() if target is None else SpinOperator.identity(target)
+
+    @staticmethod
+    def plus(target):
+        """sigma^+ = (X + iY)/2 = |0><1| on `target`."""
+        return 0.5 * _SpinNS.x(target) + 0.5j * _SpinNS.y(target)
+
+    @staticmethod
+    def minus(target):
+        """sigma^- = (X - iY)/2 = |1><0| on `target`."""
+        return 0.5 * _SpinNS.x(target) - 0.5j * _SpinNS.y(target)
+
+    empty = staticmethod(SpinOperator.empty)
+    identity = staticmethod(SpinOperator.identity)
+    from_word = staticmethod(SpinOperator.from_word)
 
 
 spin = _SpinNS()
 
 
 class ObserveResult:
-    def __init__(self, e):
+    def __init__(self, e, op=None, psi=None, n=0, shots=-1):
         self._e = e
+        self._op, self._psi, self._n, self._shots = op, psi, n, shots
 
-    def expectation(self, *a):
-        return self._e
+    def expectation(self, sub_term=None):
+        """Expectation of the whole operator, or of one of its terms (without its coefficient)."""
+        if sub_term is None:
+            return self._e
+        sub_term = _as_op(sub_term)
+        key, _ = sub_term._single("expectation(sub_term)")
+        if not any(SpinOperator({k: 1}).canonicalize().terms.keys() ==
+                   SpinOperator({key: 1}).canonicalize().terms.keys() for k in self._op.terms):
+            raise ValueError("nudaq: expectation(sub_term): the term is not part of the observed operator")
+        return _expect(SpinOperator({key: 1.0}), self._psi, self._n, self._shots)
+
+    def get_spin(self):
+        return self._op
+
+    def counts(self, sub_term=None):
+        raise NotImplementedError("nudaq: ObserveResult.counts is not supported")
 
 
-def observe(kernel_, op, *args, shots_count=-1):
-    ctx = kernel_._run(args)
-    if ctx.measured:
-        raise RuntimeError("nudaq: do not measure inside kernels passed to observe")
-    n = ctx.n
-    maxq = max([q for k in op.terms for q, _ in k] + [-1])
-    if maxq >= n:
-        raise ValueError("nudaq: spin operator acts on more qubits than the kernel allocates")
-    psi = ctx.state.reshape(-1)
+def _expect(op, psi, n, shots):
     e = np.vdot(psi, op._matrix(n) @ psi)
     if abs(e.imag) > 1e-9:
         raise ValueError("nudaq: non-Hermitian observable")
     e = float(e.real)
-    if shots_count and shots_count > 0:
-        e = e + _rng.normal(0, 1 / math.sqrt(shots_count))  # crude shot noise
-    return ObserveResult(e)
+    if shots and shots > 0:
+        e = e + _rng.normal(0, 1 / math.sqrt(shots))  # crude shot noise
+    return e
+
+
+def observe(kernel_, op, *args, shots_count=-1):
+    """<psi|H|psi> for the state the kernel prepares. A list of operators gives a list of results."""
+    if isinstance(op, (list, tuple)):
+        return [observe(kernel_, o, *args, shots_count=shots_count) for o in op]
+    op = _as_op(op)
+    ctx = kernel_._run(args)
+    if ctx.measured:
+        raise RuntimeError("nudaq: do not measure inside kernels passed to observe")
+    n = ctx.n
+    if op.degrees and op.max_degree >= n:
+        raise ValueError("nudaq: spin operator acts on more qubits than the kernel allocates")
+    psi = ctx.state.reshape(-1)
+    return ObserveResult(_expect(op, psi, n, shots_count), op, psi, n, shots_count)
 
 
 def get_unitary(kernel_, *args):
