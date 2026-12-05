@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0
 
 - Spin operators follow more of `cudaq.spin`: `plus`, `minus`, `empty`, `identity`, `from_word`;
   `term_count`, `qubit_count`, `degrees`, `min_degree`, `max_degree`, iteration, `==`, `copy`,
