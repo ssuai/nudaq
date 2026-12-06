@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- `draw` showed the gates inside `cudaq.adjoint(...)` as if they were not inverted, and the gates
+  inside `cudaq.control(...)` without the extra control. It now lists the inverted gates in reverse
+  order (rotations with negated angles, other gates with a dagger) and adds the control qubit.
+  The simulation itself was correct.
+- `gate.adj(...)` on a rotation is drawn with the negated angle (`ry(-0.300)`) instead of `ry†(0.300)`.
+
 ## 0.2.0
 
 - Spin operators follow more of `cudaq.spin`: `plus`, `minus`, `empty`, `identity`, `from_word`;

@@ -96,3 +96,24 @@ def test_unsupported_api_raises_clearly():
         nudaq.get_unitary(_one_qubit)
     with pytest.raises(RuntimeError, match="reset"):
         nudaq.get_state(_uses_reset)
+
+
+@nudaq.kernel
+def _draw_enc(q: nudaq.qview, a: float):
+    ry(a, q[0])
+    s(q[0])
+
+
+@nudaq.kernel
+def _draw_main(a: float):
+    q = nudaq.qvector(2)
+    _draw_enc(q, a)
+    nudaq.adjoint(_draw_enc, q, a)
+    nudaq.control(_draw_enc, q[1], q, a)
+
+
+def test_draw_shows_adjoint_and_control_sub_kernels():
+    lines = nudaq.draw(_draw_main, 0.25).splitlines()[1:]
+    assert lines == ["ry(0.250) q[0]", "s q[0]",              # enc
+                     "s† q[0]", "ry(-0.250) q[0]",            # adjoint: reversed and inverted
+                     "ry(0.250) q[0] ctrl=[1]", "s q[0] ctrl=[1]"]  # control: extra control

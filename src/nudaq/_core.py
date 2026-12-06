@@ -282,7 +282,7 @@ class _Gate:
         ps, qs = self._params(args)
         U = self.matfn(*ps).conj().T
         qi, _ = _flatten_qubits(qs)
-        ctx.ops.append((self.name + "†", ps, [], qi))
+        ctx.ops.append(_adjoint_op((self.name, ps, [], qi)))
         if self.nt == 1 and self.bc:
             for q in qi:
                 ctx.apply(U, [q])
@@ -482,31 +482,55 @@ def kernel(fn=None, **kw):
     return _Kernel(fn)
 
 
-def _sub(kernel_, args, record):
+def _sub(kernel_, args):
+    """Run a sub-kernel without applying it: returns its gates and its entries for draw (which are
+    taken out of ctx.ops, so that the caller can add them back transformed)."""
     ctx = _need_ctx()
     old = ctx.record
+    start = len(ctx.ops)
     ctx.record = []
     try:
         kernel_(*args)
         ops = ctx.record
     finally:
         ctx.record = old
-    return ops
+    drawn = ctx.ops[start:]
+    del ctx.ops[start:]
+    return ops, drawn
+
+
+_SELF_ADJOINT = {"x", "y", "z", "h", "swap"}
+_ROTATIONS = {"rx", "ry", "rz", "r1"}
+
+
+def _adjoint_op(entry):
+    """The draw entry of the inverse of a gate: rotations get the negated angle, u3(θ, φ, λ) becomes
+    u3(-θ, -λ, -φ), other gates get a dagger (or lose it)."""
+    name, ps, cs, ts = entry
+    if name in _SELF_ADJOINT:
+        return entry
+    if name in _ROTATIONS:
+        return name, [-p for p in ps], cs, ts
+    if name == "u3":
+        return name, [-ps[0], -ps[2], -ps[1]], cs, ts
+    return (name[:-1] if name.endswith("†") else name + "†"), ps, cs, ts
 
 
 def adjoint(kernel_, *args):
     ctx = _need_ctx()
-    ops = _sub(kernel_, args, True)
+    ops, drawn = _sub(kernel_, args)
     for U, t, c, neg in reversed(ops):
         ctx.apply(np.asarray(U).conj().T, t, c, neg)
+    ctx.ops.extend(_adjoint_op(e) for e in reversed(drawn))
 
 
 def control(kernel_, ctrl, *args):
     ctx = _need_ctx()
     cq, cneg = _flatten_qubits([ctrl])
-    ops = _sub(kernel_, args, True)
+    ops, drawn = _sub(kernel_, args)
     for U, t, c, neg in ops:
         ctx.apply(U, t, tuple(c) + tuple(cq), tuple(neg) + tuple(cneg))
+    ctx.ops.extend((name, ps, list(cs) + list(cq), ts) for name, ps, cs, ts in drawn)
 
 
 # --------------------------------------------------------------------------
